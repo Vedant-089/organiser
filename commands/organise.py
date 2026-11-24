@@ -12,6 +12,11 @@ TARGET_CHANNEL_ID = 1492150269901934776
 END_CHANNEL_ID = 1489538138258014268
 PURCHASE_TRACKER_AUTHOR_ID = 716390085896962058
 PURCHASE_TRACKER_MESSAGE = "You purchased an Incense for 50 shards!"
+PURCHASE_TRACKER_PATTERN = re.compile(
+    rf"^{re.escape(PURCHASE_TRACKER_MESSAGE)}"
+    r"(?:\s*(?:-#\s*)?Incense ID:\s*`?[A-Za-z0-9]+`?)?"
+    r"\s*$"
+)
 RESERVE_ACCESS_ROLE_ID = 1490123523543400749
 ORG_BUYER_ROLE_NAME = "Org Buyer"
 CATEGORY_TRACKED_CHANNEL_NAMES = {
@@ -398,6 +403,10 @@ def add_bought_channel_name(incense_data, channel_name):
         bought_channels,
         key=lambda name: int(name.split("-")[1]),
     )
+
+
+def is_purchase_tracker_message(content):
+    return PURCHASE_TRACKER_PATTERN.fullmatch((content or "").strip()) is not None
 
 
 def normalize_incense_channel_name(channel_name):
@@ -2105,7 +2114,7 @@ class OrganiseCog(OrganiseBaseCog):
         if (
             message.guild is not None
             and message.author.id == PURCHASE_TRACKER_AUTHOR_ID
-            and message.content.strip() == PURCHASE_TRACKER_MESSAGE
+            and is_purchase_tracker_message(message.content)
         ):
             channel_name = getattr(message.channel, "name", "")
             normalized_channel_name = normalize_incense_channel_name(channel_name)

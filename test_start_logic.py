@@ -5,6 +5,7 @@ from commands.organise import (
     all_tracked_channels_bought,
     build_reserve_start_messages,
     is_phase_bypassed,
+    is_purchase_tracker_message,
     mark_tracked_channels_bought,
     get_role_mentions_for_categories,
 )
@@ -179,6 +180,28 @@ class StartLogicTests(unittest.TestCase):
 
         self.assertTrue(all_tracked_channels_bought(buyers_data, incense_data))
         self.assertEqual(incense_data["bought_channels"], ["incense-1", "incense-2"])
+
+    def test_purchase_message_accepts_any_incense_id(self):
+        self.assertTrue(
+            is_purchase_tracker_message("You purchased an Incense for 50 shards!")
+        )
+        self.assertTrue(
+            is_purchase_tracker_message(
+                "You purchased an Incense for 50 shards!\n"
+                "-# Incense ID: `6b05a4dfe19bd95a522d4aef`"
+            )
+        )
+        self.assertTrue(
+            is_purchase_tracker_message(
+                "You purchased an Incense for 50 shards!\n"
+                "-# Incense ID: `abc123`"
+            )
+        )
+        self.assertFalse(
+            is_purchase_tracker_message(
+                "You purchased an Incense for 50 shards!\nSomething else"
+            )
+        )
 
 
 if __name__ == "__main__":
