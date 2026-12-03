@@ -600,16 +600,95 @@ def buyer_has_reserve(buyer):
     return bool(get_reserve_list(buyer))
 
 
+def reserve_groups_for_update(buyer):
+    groups = buyer.get("reserve_groups")
+    if isinstance(groups, list):
+        cleaned = []
+        for group in groups:
+            if isinstance(group, list):
+                names = [name.strip() for name in group if isinstance(name, str) and name.strip()]
+                if names:
+                    cleaned.append(names)
+            elif isinstance(group, str) and group.strip():
+                cleaned.append([group.strip()])
+        return cleaned
+
+    reserves = get_reserve_list(buyer)
+    if reserves:
+        # Older data stored one add, even when that add expanded into several forms.
+        return [list(reserves)]
+    return []
+
+
+def get_used_reserve_slots(buyer):
+    if isinstance(buyer.get("reserve_groups"), list):
+        return len(reserve_groups_for_update(buyer))
+    return 1 if get_reserve_list(buyer) else 0
+
+
+def buyer_can_add_reserve(buyer):
+    return get_used_reserve_slots(buyer) < get_reserve_slots(buyer.get("category"), buyer)
+
+
+def set_reserve_groups(buyer, groups):
+    buyer["reserve_groups"] = groups
+    buyer["reserve"] = [name for group in groups for name in group]
+
+
+def record_reserve_group(buyer, names):
+    cleaned_names = [name.strip() for name in names if isinstance(name, str) and name.strip()]
+    if not cleaned_names or not buyer_can_add_reserve(buyer):
+        return False
+
+    groups = reserve_groups_for_update(buyer)
+    groups.append(cleaned_names)
+    set_reserve_groups(buyer, groups)
+    return True
+
+
+def reserve_names_match(stored_name, target_name, form_to_base):
+    res_norm = normalize_pokemon_name(stored_name)
+    if res_norm.startswith("all "):
+        res_target = res_norm[4:].strip()
+    elif res_norm.startswith("normal "):
+        res_target = res_norm[7:].strip()
+    else:
+        res_target = res_norm
+
+    res_base = form_to_base.get(res_target, res_target)
+    target_base = form_to_base.get(target_name, target_name)
+    return res_base == target_base or res_norm == target_name
+
+
+def remove_reserve_group_matching(buyer, target_name, form_to_base):
+    groups = reserve_groups_for_update(buyer)
+    kept = []
+    removed = None
+    for group in groups:
+        if removed is None and any(
+            reserve_names_match(name, target_name, form_to_base) for name in group
+        ):
+            removed = group
+            continue
+        kept.append(group)
+
+    if removed is None:
+        return None
+
+    set_reserve_groups(buyer, kept)
+    return removed
+
+
 def get_claimed_spots_for_user(buyers_data, user_id):
     return [buyer for buyer in buyers_data.get("buyers", []) if buyer.get("claimed_user") == user_id]
 
 
 def get_open_reserve_spots_for_user(buyers_data, user_id):
-    return [buyer for buyer in get_claimed_spots_for_user(buyers_data, user_id) if not buyer_has_reserve(buyer)]
+    return [buyer for buyer in get_claimed_spots_for_user(buyers_data, user_id) if buyer_can_add_reserve(buyer)]
 
 
 def get_locked_reserve_spots_for_user(buyers_data, user_id):
-    return [buyer for buyer in get_claimed_spots_for_user(buyers_data, user_id) if buyer_has_reserve(buyer)]
+    return [buyer for buyer in get_claimed_spots_for_user(buyers_data, user_id) if not buyer_can_add_reserve(buyer)]
 
 
 def get_purchase_channel_count(buyer):
@@ -1050,9 +1129,10 @@ class ReserveSpotSelectView(ui.View):
             await interaction.response.send_message("❌ That spot is no longer available.", ephemeral=True)
             return
 
-        if buyer_has_reserve(buyer):
+        if not buyer_can_add_reserve(buyer):
+            slots = get_reserve_slots(buyer.get("category"), buyer)
             await interaction.response.send_message(
-                "❌ This spot already has a reserve set and can't be changed again.",
+                f"❌ {buyer['category']} already has the maximum of {slots} reserve(s).",
                 ephemeral=True,
             )
             return
@@ -1552,7 +1632,8 @@ class OrganiseBaseCog(commands.Cog):
         return False
 
     async def apply_reserve_to_buyer(self, buyers_data, buyer, target_base, form_to_base, base_to_forms=None, reserve_value_override=None):
-        if buyer_has_reserve(buyer):
+        reserve_slots = get_reserve_slots(buyer.get("category"), buyer)
+        if get_used_reserve_slots(buyer) >= reserve_slots:
             return None
 
         rv_norm = normalize_pokemon_name(reserve_value_override) if reserve_value_override else ""
@@ -1585,32 +1666,47 @@ class OrganiseBaseCog(commands.Cog):
 
         reserve_rules = self.load_reserve_rules()
 
+        def collect_reserved_forms(reserve_names):
+            reserved_forms = set()
+            for res in reserve_names:
+                res_norm = normalize_pokemon_name(res)
+                if not res_norm:
+                    continue
+                reserved_forms.add(res_norm)
+                if res_norm.startswith("all "):
+                    res_base = res_norm[4:].strip()
+                    reserved_forms.add(res_base)
+                    for form_name in base_to_forms.get(res_base, set()):
+                        reserved_forms.add(form_name)
+            return reserved_forms
+
         taken_forms = set()
         for other_buyer in buyers_data.get("buyers", []):
             if other_buyer is buyer:
                 continue
-            for res in get_reserve_list(other_buyer):
-                res_norm = normalize_pokemon_name(res)
-                if res_norm:
-                    taken_forms.add(res_norm)
-                    if res_norm.startswith("all "):
-                        res_base = res_norm[4:].strip()
-                        taken_forms.add(res_base)
-                        for f in base_to_forms.get(res_base, set()):
-                            taken_forms.add(f)
+            taken_forms.update(collect_reserved_forms(get_reserve_list(other_buyer)))
+
+        own_forms = collect_reserved_forms(get_reserve_list(buyer))
 
         final_reserves = []
+        already_owned = False
         for form in forms_to_check:
             if self.is_blocked_reserve_name(form, reserve_rules, form_to_base):
+                continue
+            if form in own_forms:
+                already_owned = True
                 continue
             if form in taken_forms:
                 continue
             final_reserves.append(form)
 
         if not final_reserves:
+            if already_owned:
+                return "❌ You already reserved that Pokemon."
             return "🚫 All requested forms are either blocked or already reserved by others."
 
-        buyer["reserve"] = final_reserves
+        if not record_reserve_group(buyer, final_reserves):
+            return None
         self.save_buyers(buyers_data)
 
         await self.refresh_active_organiser_message(buyers_data)
@@ -1621,8 +1717,16 @@ class OrganiseBaseCog(commands.Cog):
             display = ", ".join(display_items[:4]) + f" +{len(display_items)-4}....."
         else:
             display = ", ".join(display_items)
-            
-        return f"***✅ Reserve set for {buyer['category']}: {display}***. Use **o!r remove <name>** to remove reserve."
+
+        remaining = reserve_slots - get_used_reserve_slots(buyer)
+        if remaining:
+            extra = f" You can add {remaining} more."
+        else:
+            extra = ""
+        return (
+            f"***✅ Reserve set for {buyer['category']}: {display}***.{extra} "
+            "Use **o!r remove <name>** to remove reserve."
+        )
 
     async def resolve_channel(self, channel_id):
         channel = self.bot.get_channel(channel_id)
@@ -2601,29 +2705,21 @@ class OrganiseCog(OrganiseBaseCog):
 
             spot_to_clear = None
             if not target_name:
-                if len(locked_spots) == 1:
-                    spot_to_clear = locked_spots[0]
-                else:
+                if len(locked_spots) != 1 or len(reserve_groups_for_update(locked_spots[0])) != 1:
                     await ctx.send("❌ You have multiple reserves. Please specify which one to remove: `o!r remove <name>`")
                     return
+                spot_to_clear = locked_spots[0]
+                set_reserve_groups(spot_to_clear, [])
             else:
-                target_base = form_to_base.get(target_name, target_name)
                 for spot in locked_spots:
-                    for res in get_reserve_list(spot):
-                        res_norm = normalize_pokemon_name(res)
-                        res_target = res_norm[4:].strip() if res_norm.startswith("all ") else (res_norm[7:].strip() if res_norm.startswith("normal ") else res_norm)
-                        res_base = form_to_base.get(res_target, res_target)
-                        if res_base == target_base or res_norm == target_name:
-                            spot_to_clear = spot
-                            break
-                    if spot_to_clear:
+                    if remove_reserve_group_matching(spot, target_name, form_to_base):
+                        spot_to_clear = spot
                         break
-                
+
                 if not spot_to_clear:
                     await ctx.send("❌ No matching reserve found.")
                     return
 
-            spot_to_clear["reserve"] = []
             buyers_data["ready_prompt_sent"] = False
             self.save_buyers(buyers_data)
             await self.refresh_active_organiser_message(buyers_data)
@@ -2685,14 +2781,16 @@ class OrganiseCog(OrganiseBaseCog):
                     else:
                         reserve_value = target_base
 
-        open_spots = [buyer for buyer in claimed_spots if not buyer_has_reserve(buyer)]
-        locked_spots = [buyer for buyer in claimed_spots if buyer_has_reserve(buyer)]
+        open_spots = [buyer for buyer in claimed_spots if buyer_can_add_reserve(buyer)]
+        locked_spots = [buyer for buyer in claimed_spots if not buyer_can_add_reserve(buyer)]
 
         if not open_spots:
-            locked_categories = ", ".join(buyer["category"] for buyer in locked_spots) if locked_spots else "none"
+            locked_categories = ", ".join(
+                f"{buyer['category']} ({get_used_reserve_slots(buyer)}/{get_reserve_slots(buyer.get('category'), buyer)})"
+                for buyer in locked_spots
+            ) if locked_spots else "none"
             await ctx.send(
-                f"❌ You already set reserves for every claimed spot. Locked spots: {locked_categories}. "
-                "A reserve can't be changed again once it is set."
+                f"❌ You already set the maximum reserves for every claimed spot. Full spots: {locked_categories}."
             )
             return
 
@@ -2713,7 +2811,8 @@ class OrganiseCog(OrganiseBaseCog):
         chosen_spot = open_spots[0]
         result_message = await self.apply_reserve_to_buyer(buyers_data, chosen_spot, target_base, form_to_base, base_to_forms, reserve_value_override=reserve_value)
         if result_message is None:
-            await ctx.send("❌ This spot already has a reserve set and can't be changed again.")
+            slots = get_reserve_slots(chosen_spot.get("category"), chosen_spot)
+            await ctx.send(f"❌ {chosen_spot['category']} already has the maximum of {slots} reserve(s).")
             return
 
         await ctx.send(result_message)

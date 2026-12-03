@@ -5,8 +5,12 @@ from commands.organise import (
     all_tracked_channels_bought,
     build_reserve_start_messages,
     is_phase_bypassed,
+    buyer_can_add_reserve,
+    get_used_reserve_slots,
     is_purchase_tracker_message,
     mark_tracked_channels_bought,
+    record_reserve_group,
+    remove_reserve_group_matching,
     get_role_mentions_for_categories,
 )
 
@@ -202,6 +206,42 @@ class StartLogicTests(unittest.TestCase):
                 "You purchased an Incense for 50 shards!\nSomething else"
             )
         )
+
+    def test_field_with_two_reserves_accepts_a_second_add(self):
+        buyer = {"category": "Reserves", "max_reserves": 2, "reserve": ["vulpix"]}
+
+        self.assertEqual(get_used_reserve_slots(buyer), 1)
+        self.assertTrue(buyer_can_add_reserve(buyer))
+        self.assertTrue(record_reserve_group(buyer, ["eevee"]))
+        self.assertEqual(buyer["reserve"], ["vulpix", "eevee"])
+        self.assertFalse(buyer_can_add_reserve(buyer))
+        self.assertFalse(record_reserve_group(buyer, ["pikachu"]))
+
+    def test_field_with_one_reserve_stays_capped(self):
+        buyer = {"category": "Rares", "max_reserves": 1, "reserve": ["vulpix"]}
+
+        self.assertFalse(buyer_can_add_reserve(buyer))
+
+    def test_expanded_forms_count_as_one_reserve_slot(self):
+        buyer = {
+            "category": "Reserves",
+            "max_reserves": 2,
+            "reserve": ["pikachu", "alolan pikachu"],
+        }
+
+        self.assertEqual(get_used_reserve_slots(buyer), 1)
+        self.assertTrue(record_reserve_group(buyer, ["eevee"]))
+        self.assertEqual(buyer["reserve"], ["pikachu", "alolan pikachu", "eevee"])
+        self.assertEqual(get_used_reserve_slots(buyer), 2)
+
+    def test_removing_one_reserve_keeps_the_other(self):
+        buyer = {"category": "Reserves", "max_reserves": 2, "reserve": []}
+        record_reserve_group(buyer, ["vulpix"])
+        record_reserve_group(buyer, ["eevee"])
+
+        self.assertEqual(remove_reserve_group_matching(buyer, "vulpix", {}), ["vulpix"])
+        self.assertEqual(buyer["reserve"], ["eevee"])
+        self.assertTrue(buyer_can_add_reserve(buyer))
 
 
 if __name__ == "__main__":
