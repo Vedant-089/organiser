@@ -9,6 +9,7 @@ from commands.organise import (
     get_used_reserve_slots,
     is_purchase_tracker_message,
     mark_tracked_channels_bought,
+    merge_resume_channel_ids,
     record_reserve_group,
     remove_reserve_group_matching,
     get_role_mentions_for_categories,
@@ -242,6 +243,12 @@ class StartLogicTests(unittest.TestCase):
         self.assertEqual(remove_reserve_group_matching(buyer, "vulpix", {}), ["vulpix"])
         self.assertEqual(buyer["reserve"], ["eevee"])
         self.assertTrue(buyer_can_add_reserve(buyer))
+
+    def test_resume_includes_paused_channels_missing_from_saved_ids(self):
+        self.assertEqual(
+            merge_resume_channel_ids(["10", 10, 11], [12, "11"]),
+            [10, 11, 12],
+        )
 
 
 if __name__ == "__main__":

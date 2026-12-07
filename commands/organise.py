@@ -368,24 +368,67 @@ def remove_paused_channel_id(buyers_data, channel_id):
     ]
 
 
-def add_incense_channel_id(incense_data, channel_id):
-    paused_channel_ids = incense_data.get("paused_channel_ids", [])
-    if not isinstance(paused_channel_ids, list):
-        paused_channel_ids = []
+def normalize_channel_id(channel_id):
+    try:
+        return int(channel_id)
+    except (TypeError, ValueError):
+        return None
 
-    if channel_id not in paused_channel_ids:
-        paused_channel_ids.append(channel_id)
+
+def add_incense_channel_id(incense_data, channel_id):
+    normalized_id = normalize_channel_id(channel_id)
+    if normalized_id is None:
+        return
+
+    paused_channel_ids = []
+    for existing_id in incense_data.get("paused_channel_ids", []):
+        existing_normalized = normalize_channel_id(existing_id)
+        if existing_normalized is not None and existing_normalized not in paused_channel_ids:
+            paused_channel_ids.append(existing_normalized)
+
+    if normalized_id not in paused_channel_ids:
+        paused_channel_ids.append(normalized_id)
     incense_data["paused_channel_ids"] = paused_channel_ids
 
 
 def remove_incense_channel_id(incense_data, channel_id):
+    normalized_id = normalize_channel_id(channel_id)
     paused_channel_ids = incense_data.get("paused_channel_ids", [])
     if not isinstance(paused_channel_ids, list):
         paused_channel_ids = []
 
     incense_data["paused_channel_ids"] = [
-        paused_channel_id for paused_channel_id in paused_channel_ids if paused_channel_id != channel_id
+        existing_normalized
+        for existing_id in paused_channel_ids
+        for existing_normalized in [normalize_channel_id(existing_id)]
+        if existing_normalized is not None and existing_normalized != normalized_id
     ]
+
+
+def merge_resume_channel_ids(stored_ids, discovered_ids):
+    merged = []
+    seen = set()
+    for channel_id in list(stored_ids or []) + list(discovered_ids or []):
+        normalized_id = normalize_channel_id(channel_id)
+        if normalized_id is None or normalized_id in seen:
+            continue
+        seen.add(normalized_id)
+        merged.append(normalized_id)
+    return merged
+
+
+def paused_incense_channel_ids(channels, member):
+    paused_ids = []
+    for channel in channels:
+        if not isinstance(channel, discord.TextChannel):
+            continue
+        if normalize_incense_channel_name(getattr(channel, "name", "")) is None:
+            continue
+        if channel.overwrites_for(member).send_messages is False:
+            normalized_id = normalize_channel_id(channel.id)
+            if normalized_id is not None:
+                paused_ids.append(normalized_id)
+    return paused_ids
 
 
 def add_bought_channel_name(incense_data, channel_name):
@@ -1438,6 +1481,7 @@ class OrganiseBaseCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.claim_cooldowns = {}
+        self._incense_state_lock = asyncio.Lock()
 
     async def add_round_buyer_role(self, guild, user_id, buyers_data):
         role = get_round_buyer_role(guild, buyers_data)
@@ -1534,6 +1578,13 @@ class OrganiseBaseCog(commands.Cog):
     def save_incense_state(self, data):
         with open(INCENSE_FILE, "w") as f:
             json.dump(data, f, indent=2)
+
+    async def mutate_incense_state(self, mutator):
+        async with self._incense_state_lock:
+            data = self.load_incense_state()
+            mutator(data)
+            self.save_incense_state(data)
+            return data
 
     def load_class_names(self):
         if not os.path.exists(CLASS_FILE):
@@ -2071,27 +2122,25 @@ class OrganiseCog(OrganiseBaseCog):
         buyers_data["incense_completion_pinged"] = True
         self.save_buyers(buyers_data)
 
-    async def pause_channel_for_tracker(self, channel, incense_data, target_member):
+    async def pause_channel_for_tracker(self, channel, target_member):
         if not isinstance(channel, discord.abc.GuildChannel):
             return False
 
         if target_member is None:
             return False
 
-        overwrite = channel.overwrites_for(target_member)
-        overwrite.send_messages = False
-
-        try:
-            await channel.set_permissions(
-                target_member,
-                overwrite=overwrite,
-                reason="Tracker auto-pause after incense purchase",
-            )
-        except (discord.Forbidden, discord.HTTPException):
+        if not await self.set_tracker_send_permissions(
+            channel,
+            channel.guild,
+            False,
+            tracker_member=target_member,
+            reason="Tracker auto-pause after incense purchase",
+        ):
             return False
 
-        add_incense_channel_id(incense_data, channel.id)
-        self.save_incense_state(incense_data)
+        await self.mutate_incense_state(
+            lambda data: add_incense_channel_id(data, channel.id)
+        )
 
         try:
             await channel.send("Incense Paused")
@@ -2100,23 +2149,31 @@ class OrganiseCog(OrganiseBaseCog):
 
         return True
 
-    async def set_tracker_send_permissions(self, channel, guild, enabled):
-        tracker_member = await self.get_tracker_member(guild)
+    async def set_tracker_send_permissions(self, channel, guild, enabled, tracker_member=None, reason="Manual tracker pause/resume command"):
+        if tracker_member is None:
+            tracker_member = await self.get_tracker_member(guild)
         if tracker_member is None:
             return False
 
         overwrite = channel.overwrites_for(tracker_member)
         overwrite.send_messages = enabled
 
-        try:
-            await channel.set_permissions(
-                tracker_member,
-                overwrite=overwrite,
-                reason="Manual tracker pause/resume command",
-            )
-            return True
-        except (discord.Forbidden, discord.HTTPException):
-            return False
+        for attempt in range(2):
+            try:
+                await channel.set_permissions(
+                    tracker_member,
+                    overwrite=overwrite,
+                    reason=reason,
+                )
+                return True
+            except discord.Forbidden:
+                return False
+            except discord.HTTPException:
+                if attempt == 0:
+                    await asyncio.sleep(1)
+                    continue
+                return False
+        return False
 
     async def pause_tracked_channels(self, ctx, incense_data):
         tracker_member = await self.get_tracker_member(ctx.guild)
@@ -2124,7 +2181,7 @@ class OrganiseCog(OrganiseBaseCog):
             await ctx.send("❌ Tracker member not found in this server.")
             return
 
-        channel_ids = incense_data.get("paused_channel_ids", [])
+        channel_ids = merge_resume_channel_ids(incense_data.get("paused_channel_ids", []), [])
         if not channel_ids:
             await ctx.send("ℹ️ No tracked incense channels are stored yet.")
             return
@@ -2132,7 +2189,7 @@ class OrganiseCog(OrganiseBaseCog):
         paused_count = 0
         failed_count = 0
 
-        for channel_id in list(dict.fromkeys(channel_ids)):
+        for channel_id in channel_ids:
             channel = ctx.guild.get_channel(channel_id)
             if channel is None:
                 try:
@@ -2162,17 +2219,30 @@ class OrganiseCog(OrganiseBaseCog):
             await ctx.send("❌ Tracker member not found in this server.")
             return
 
-        channel_ids = incense_data.get("paused_channel_ids", [])
+        try:
+            guild_channels = await ctx.guild.fetch_channels()
+        except (discord.Forbidden, discord.HTTPException):
+            guild_channels = list(ctx.guild.channels)
+
+        channels_by_id = {
+            normalize_channel_id(channel.id): channel
+            for channel in guild_channels
+            if normalize_channel_id(channel.id) is not None
+        }
+        channel_ids = merge_resume_channel_ids(
+            incense_data.get("paused_channel_ids", []),
+            paused_incense_channel_ids(guild_channels, tracker_member),
+        )
         if not channel_ids:
             await ctx.send("ℹ️ No tracked incense channels are paused.")
             return
 
         resumed_count = 0
         failed_count = 0
-        remaining_channel_ids = []
+        resumed_ids = set()
 
-        for channel_id in list(dict.fromkeys(channel_ids)):
-            channel = ctx.guild.get_channel(channel_id)
+        for channel_id in channel_ids:
+            channel = channels_by_id.get(channel_id) or ctx.guild.get_channel(channel_id)
             if channel is None:
                 try:
                     fetched = await self.bot.fetch_channel(channel_id)
@@ -2182,17 +2252,27 @@ class OrganiseCog(OrganiseBaseCog):
 
             if channel is None:
                 failed_count += 1
-                remaining_channel_ids.append(channel_id)
                 continue
 
-            if await self.set_tracker_send_permissions(channel, ctx.guild, True):
+            if await self.set_tracker_send_permissions(
+                channel,
+                ctx.guild,
+                True,
+                tracker_member=tracker_member,
+            ):
                 resumed_count += 1
+                resumed_ids.add(channel_id)
             else:
                 failed_count += 1
-                remaining_channel_ids.append(channel_id)
 
-        incense_data["paused_channel_ids"] = remaining_channel_ids
-        self.save_incense_state(incense_data)
+        def drop_resumed_channels(data):
+            data["paused_channel_ids"] = [
+                existing_id
+                for existing_id in merge_resume_channel_ids(data.get("paused_channel_ids", []), [])
+                if existing_id not in resumed_ids
+            ]
+
+        await self.mutate_incense_state(drop_resumed_channels)
 
         await ctx.send(
             f"✅ Resumed {resumed_count} tracked incense channel(s)." + (
@@ -2225,14 +2305,14 @@ class OrganiseCog(OrganiseBaseCog):
             if normalized_channel_name is None:
                 return
 
+            await self.mutate_incense_state(
+                lambda data: add_bought_channel_name(data, normalized_channel_name)
+            )
             incense_data = self.load_incense_state()
-            add_incense_channel_id(incense_data, message.channel.id)
-            add_bought_channel_name(incense_data, normalized_channel_name)
-            self.save_incense_state(incense_data)
 
             tracker_member = await self.get_tracker_member(message.guild)
             if tracker_member is not None:
-                await self.pause_channel_for_tracker(message.channel, incense_data, tracker_member)
+                await self.pause_channel_for_tracker(message.channel, tracker_member)
 
             buyers_data = self.load_buyers()
             tracked_category = get_category_for_purchase_channel(buyers_data, channel_name)
@@ -2460,9 +2540,7 @@ class OrganiseCog(OrganiseBaseCog):
             await self.remove_round_buyer_role(user_id, buyers_data, ctx.guild)
         await self.clear_round_buyer_roles(buyers_data, ctx.guild)
 
-        incense_data = self.load_incense_state()
-        incense_data["bought_channels"] = []
-        self.save_incense_state(incense_data)
+        await self.mutate_incense_state(lambda data: data.__setitem__("bought_channels", []))
 
         self.save_buyers(default_buyer_state())
         await ctx.send("✅ Organiser data archived, buyer.json cleared, and bought channels reset.")
@@ -2608,9 +2686,9 @@ class OrganiseCog(OrganiseBaseCog):
             await self.maybe_send_completion_ping(buyers_data, force=True)
             message = "✅ Phase 1 bypassed. The round-buyer role was notified."
         else:
-            incense_data = self.load_incense_state()
-            mark_tracked_channels_bought(buyers_data, incense_data)
-            self.save_incense_state(incense_data)
+            incense_data = await self.mutate_incense_state(
+                lambda data: mark_tracked_channels_bought(buyers_data, data)
+            )
             await self.maybe_send_incense_completion_ping(
                 buyers_data,
                 incense_data,
@@ -2827,10 +2905,10 @@ class OrganiseCog(OrganiseBaseCog):
             await ctx.send("❌ This command can only be used in a server channel.")
             return
 
-        incense_data = self.load_incense_state()
         if await self.set_tracker_send_permissions(ctx.channel, ctx.guild, False):
-            add_incense_channel_id(incense_data, ctx.channel.id)
-            self.save_incense_state(incense_data)
+            await self.mutate_incense_state(
+                lambda data: add_incense_channel_id(data, ctx.channel.id)
+            )
             await ctx.send("✅ Send message permission removed in this channel.")
         else:
             await ctx.send("❌ Failed to remove send message permission in this channel.")
@@ -2858,10 +2936,10 @@ class OrganiseCog(OrganiseBaseCog):
             await ctx.send("❌ This command can only be used in a server channel.")
             return
 
-        incense_data = self.load_incense_state()
         if await self.set_tracker_send_permissions(ctx.channel, ctx.guild, True):
-            remove_incense_channel_id(incense_data, ctx.channel.id)
-            self.save_incense_state(incense_data)
+            await self.mutate_incense_state(
+                lambda data: remove_incense_channel_id(data, ctx.channel.id)
+            )
             await ctx.send("✅ Send message permission restored in this channel.")
         else:
             await ctx.send("❌ Failed to restore send message permission in this channel.")
