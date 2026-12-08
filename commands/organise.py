@@ -8,6 +8,8 @@ import discord
 from discord import ui
 from discord.ext import commands
 
+from commands.sync import category_ids_for_guild, load_sync_data
+
 TARGET_CHANNEL_ID = 1492150269901934776
 END_CHANNEL_ID = 1489538138258014268
 PURCHASE_TRACKER_AUTHOR_ID = 716390085896962058
@@ -2213,10 +2215,15 @@ class OrganiseCog(OrganiseBaseCog):
             )
         )
 
-    async def resume_tracked_channels(self, ctx, incense_data):
+    async def resume_tracked_channels(self, ctx):
         tracker_member = await self.get_tracker_member(ctx.guild)
         if tracker_member is None:
             await ctx.send("❌ Tracker member not found in this server.")
+            return
+
+        category_ids = set(category_ids_for_guild(load_sync_data(), ctx.guild.id))
+        if not category_ids:
+            await ctx.send("❌ No incense categories are saved. Run `o!sync` inside one of those categories.")
             return
 
         try:
@@ -2224,36 +2231,21 @@ class OrganiseCog(OrganiseBaseCog):
         except (discord.Forbidden, discord.HTTPException):
             guild_channels = list(ctx.guild.channels)
 
-        channels_by_id = {
-            normalize_channel_id(channel.id): channel
+        channels = [
+            channel
             for channel in guild_channels
-            if normalize_channel_id(channel.id) is not None
-        }
-        channel_ids = merge_resume_channel_ids(
-            incense_data.get("paused_channel_ids", []),
-            paused_incense_channel_ids(guild_channels, tracker_member),
-        )
-        if not channel_ids:
-            await ctx.send("ℹ️ No tracked incense channels are paused.")
+            if isinstance(channel, discord.TextChannel) and channel.category_id in category_ids
+        ]
+        if not channels:
+            await ctx.send("❌ No text channels were found in the saved incense categories.")
             return
 
+        status = await ctx.send(f"⏳ Restoring send permissions in {len(channels)} channel(s)...")
         resumed_count = 0
         failed_count = 0
         resumed_ids = set()
 
-        for channel_id in channel_ids:
-            channel = channels_by_id.get(channel_id) or ctx.guild.get_channel(channel_id)
-            if channel is None:
-                try:
-                    fetched = await self.bot.fetch_channel(channel_id)
-                    channel = fetched if isinstance(fetched, discord.abc.GuildChannel) else None
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    channel = None
-
-            if channel is None:
-                failed_count += 1
-                continue
-
+        for index, channel in enumerate(channels, start=1):
             if await self.set_tracker_send_permissions(
                 channel,
                 ctx.guild,
@@ -2261,9 +2253,15 @@ class OrganiseCog(OrganiseBaseCog):
                 tracker_member=tracker_member,
             ):
                 resumed_count += 1
-                resumed_ids.add(channel_id)
+                resumed_ids.add(channel.id)
             else:
                 failed_count += 1
+
+            if index == 1 or index % 10 == 0 or index == len(channels):
+                try:
+                    await status.edit(content=f"⏳ Restoring send permissions...\n`{index}/{len(channels)}`")
+                except discord.HTTPException:
+                    pass
 
         def drop_resumed_channels(data):
             data["paused_channel_ids"] = [
@@ -2273,10 +2271,10 @@ class OrganiseCog(OrganiseBaseCog):
             ]
 
         await self.mutate_incense_state(drop_resumed_channels)
-
-        await ctx.send(
-            f"✅ Resumed {resumed_count} tracked incense channel(s)." + (
-                f" ⚠️ Failed in {failed_count} channel(s)." if failed_count else ""
+        await status.edit(
+            content=(
+                f"✅ Restored send permissions in {resumed_count} channel(s)."
+                + (f" ⚠️ Failed in {failed_count} channel(s)." if failed_count else "")
             )
         )
 
@@ -2424,13 +2422,14 @@ class OrganiseCog(OrganiseBaseCog):
                 ("o!bought", "Show purchased incense channels."),
                 ("o!pause/o!p", "Pause the current tracked channel."),
                 ("o!resume", "Resume the current tracked channel."),
+                ("o!resume all", "Restore the tracker bot's send permission in synced incense categories."),
+                ("o!sync", "Save the current channel's category for o!resume all."),
                 ("o!createincense/o!c", "Create the incense channel layout."),
             ],
             "Other": [
                 ("o!download", "Download configured image resources."),
                 ("o!rundownload", "Run the download workflow."),
                 ("o!access", "Apply configured access permissions."),
-                ("o!sync", "Synchronise bot commands."),
             ],
         }
         for section_name, commands_list in sections.items():
@@ -2954,8 +2953,7 @@ class OrganiseCog(OrganiseBaseCog):
             await ctx.send("❌ This command can only be used in a server channel.")
             return
 
-        incense_data = self.load_incense_state()
-        await self.resume_tracked_channels(ctx, incense_data)
+        await self.resume_tracked_channels(ctx)
 
     @commands.command(name="access")
     async def access(self, ctx):
