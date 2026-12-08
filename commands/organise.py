@@ -419,6 +419,29 @@ def merge_resume_channel_ids(stored_ids, discovered_ids):
     return merged
 
 
+def text_channel_ids_in_categories(raw_channels, category_ids):
+    wanted_category_ids = set()
+    for category_id in category_ids:
+        normalized_id = normalize_channel_id(category_id)
+        if normalized_id is not None:
+            wanted_category_ids.add(normalized_id)
+
+    channel_ids = []
+    for channel in raw_channels or []:
+        if not isinstance(channel, dict):
+            continue
+        try:
+            if int(channel.get("type", -1)) != 0:
+                continue
+            parent_id = normalize_channel_id(channel.get("parent_id"))
+            channel_id = normalize_channel_id(channel.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if parent_id in wanted_category_ids and channel_id is not None:
+            channel_ids.append(channel_id)
+    return channel_ids
+
+
 def paused_incense_channel_ids(channels, member):
     paused_ids = []
     for channel in channels:
@@ -2227,15 +2250,28 @@ class OrganiseCog(OrganiseBaseCog):
             return
 
         try:
-            guild_channels = await ctx.guild.fetch_channels()
+            raw_channels = await self.bot.http.get_all_guild_channels(ctx.guild.id)
         except (discord.Forbidden, discord.HTTPException):
-            guild_channels = list(ctx.guild.channels)
+            raw_channels = None
 
-        channels = [
-            channel
-            for channel in guild_channels
-            if isinstance(channel, discord.TextChannel) and channel.category_id in category_ids
-        ]
+        if raw_channels is None:
+            channels = [
+                channel
+                for channel in ctx.guild.text_channels
+                if channel.category_id in category_ids
+            ]
+        else:
+            channels = []
+            for channel_id in text_channel_ids_in_categories(raw_channels, category_ids):
+                channel = ctx.guild.get_channel(channel_id)
+                if not isinstance(channel, discord.TextChannel):
+                    try:
+                        fetched = await self.bot.fetch_channel(channel_id)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.InvalidData):
+                        fetched = None
+                    channel = fetched if isinstance(fetched, discord.TextChannel) else None
+                if channel is not None:
+                    channels.append(channel)
         if not channels:
             await ctx.send("❌ No text channels were found in the saved incense categories.")
             return

@@ -11,6 +11,7 @@ from commands.organise import (
     mark_tracked_channels_bought,
     merge_resume_channel_ids,
     record_reserve_group,
+    text_channel_ids_in_categories,
     remove_reserve_group_matching,
     get_role_mentions_for_categories,
 )
@@ -243,6 +244,17 @@ class StartLogicTests(unittest.TestCase):
         self.assertEqual(remove_reserve_group_matching(buyer, "vulpix", {}), ["vulpix"])
         self.assertEqual(buyer["reserve"], ["eevee"])
         self.assertTrue(buyer_can_add_reserve(buyer))
+
+    def test_resume_ignores_unknown_channel_types(self):
+        raw_channels = [
+            {"id": "1", "type": 4, "parent_id": None},
+            {"id": "2", "type": 0, "parent_id": "1"},
+            {"id": "3", "type": 20, "parent_id": "1"},
+            {"id": "4", "type": 0, "parent_id": "9"},
+            {"id": "5", "type": 5, "parent_id": "1"},
+        ]
+
+        self.assertEqual(text_channel_ids_in_categories(raw_channels, [1]), [2])
 
     def test_resume_includes_paused_channels_missing_from_saved_ids(self):
         self.assertEqual(
