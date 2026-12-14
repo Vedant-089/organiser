@@ -2466,6 +2466,7 @@ class OrganiseCog(OrganiseBaseCog):
                 ("o!download", "Download configured image resources."),
                 ("o!rundownload", "Run the download workflow."),
                 ("o!access", "Apply configured access permissions."),
+                ("o!game #channel <word> <description>", "Start a one-word guessing game. Administrators only."),
             ],
         }
         for section_name, commands_list in sections.items():
