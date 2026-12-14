@@ -18,7 +18,15 @@ def build_game_embed(description, host):
     else:
         embed = discord.Embed(description=text[:4096], color=discord.Color.gold())
     embed.add_field(name="Hosted by", value=host.mention, inline=False)
-    embed.set_footer(text="Send the word by itself to win.")
+    embed.add_field(
+        name="Instructions",
+        value=(
+            "Send only the exact word you think it is.\n"
+            "If you think it is pikachu, send only `pikachu`."
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="Send only the exact word you think it is. Example: pikachu, and only pikachu.")
     return embed
 
 
